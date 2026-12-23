@@ -12,3 +12,4 @@ te2rules
 seaborn
 lightgbm
 imblearn
+tldextract

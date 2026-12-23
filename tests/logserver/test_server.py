@@ -4,7 +4,6 @@ import tempfile
 import unittest
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import UUID
 
 import aiofiles
 
@@ -30,7 +29,9 @@ class TestInit(unittest.TestCase):
         sut = LogServer()
         self.assertEqual(mock_kafka_consume_handler_instance, sut.kafka_consume_handler)
         self.assertEqual(mock_kafka_produce_handler_instance, sut.kafka_produce_handler)
-        mock_kafka_consume_handler.assert_called_once_with("test_topic")
+        mock_kafka_consume_handler.assert_called_once_with(
+            "test_topic", read_committed=True
+        )
 
 
 class TestStart(unittest.IsolatedAsyncioTestCase):
@@ -121,47 +122,48 @@ class TestSend(unittest.TestCase):
 class TestFetchFromKafka(unittest.IsolatedAsyncioTestCase):
     @patch("src.logserver.server.ExactlyOnceKafkaProduceHandler")
     @patch("src.logserver.server.SimpleKafkaConsumeHandler")
-    @patch("src.logserver.server.LogServer.send")
-    @patch("src.logserver.server.logger")
-    @patch("asyncio.get_running_loop")
     @patch("src.logserver.server.ClickHouseKafkaSender")
-    @patch("src.logserver.server.uuid")
-    async def test_handle_kafka_inputs(
-        self,
-        mock_uuid,
-        mock_clickhouse,
-        mock_get_running_loop,
-        mock_logger,
-        mock_send,
-        mock_kafka_consume,
-        mock_kafka_produce,
-    ):
+    def setUp(self, mock_clickhouse, mock_kafka_consume, mock_kafka_produce):
+        self.receipts = MagicMock()
+        self.forwarded = MagicMock()
+        mock_clickhouse.side_effect = [self.receipts, self.forwarded]
         self.sut = LogServer()
-
-        mock_uuid_instance = MagicMock()
-        mock_uuid.return_value = mock_uuid_instance
-        mock_uuid.uuid4.return_value = UUID("bd72ccb4-0ef2-4100-aa22-e787122d6875")
-        mock_send_instance = AsyncMock()
-        mock_send.return_value = mock_send_instance
-        mock_loop = AsyncMock()
-        mock_get_running_loop.return_value = mock_loop
-        self.sut.kafka_consume_handler.consume.return_value = (
-            "key1",
-            "value1",
-            "topic1",
+        self.message = MagicMock()
+        self.message.value.return_value = b"value1"
+        self.consume = self.sut.kafka_consume_handler.consume_message
+        self.produce = self.sut.kafka_produce_handler.produce
+        self.sut.kafka_consume_handler.consumer.consumer_group_metadata.return_value = (
+            b"group-generation"
         )
 
-        mock_loop.run_in_executor.side_effect = [
-            ("key1", "value1", "topic1"),
-            asyncio.CancelledError(),
-        ]
+    @patch("src.logserver.server.PRODUCE_TOPIC", "to_collector")
+    async def test_forwards_kafka_input_with_its_source_offset(self):
+        self.consume.side_effect = [self.message, asyncio.CancelledError()]
 
         with self.assertRaises(asyncio.CancelledError):
             await self.sut.fetch_from_kafka()
 
-        mock_send.assert_called_once_with(
-            UUID("bd72ccb4-0ef2-4100-aa22-e787122d6875"), "value1"
+        self.produce.assert_called_once_with(
+            topic="to_collector",
+            data="value1",
+            source=(self.message, b"group-generation"),
         )
+        receipt = self.receipts.insert.call_args.args[0]
+        forwarded = self.forwarded.insert.call_args.args[0]
+        self.assertEqual(receipt["message_id"], forwarded["message_id"])
+        self.assertEqual(receipt["message_text"], "value1")
+        self.assertLessEqual(receipt["timestamp_in"], forwarded["event_timestamp"])
+
+    async def test_failed_forward_stops_before_reading_another_input(self):
+        self.consume.return_value = self.message
+        self.produce.side_effect = RuntimeError("could not forward")
+
+        with self.assertRaisesRegex(RuntimeError, "could not forward"):
+            await self.sut.fetch_from_kafka()
+
+        self.consume.assert_called_once()
+        self.receipts.insert.assert_not_called()
+        self.forwarded.insert.assert_not_called()
 
 
 class TestFetchFromFile(unittest.IsolatedAsyncioTestCase):

@@ -12,6 +12,8 @@ RUN apt-get update && \
 FROM build AS build-venv
 COPY requirements/requirements.inspector.txt /requirements.inspector.txt
 RUN /venv/bin/pip install --disable-pip-version-check -r /requirements.inspector.txt
+# StreamAD's rrcf dependency imports pkg_resources at runtime.
+RUN /venv/bin/pip install --disable-pip-version-check 'setuptools<81'
 
 # Copy the virtualenv into a distroless image
 FROM gcr.io/distroless/python3-debian12

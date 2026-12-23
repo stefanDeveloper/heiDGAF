@@ -1,7 +1,7 @@
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch, sentinel
 
-from confluent_kafka import KafkaException
+from confluent_kafka import KafkaError, KafkaException
 
 from src.base.kafka_handler import ExactlyOnceKafkaProduceHandler
 
@@ -201,6 +201,71 @@ class TestSend(unittest.TestCase):
 
         mock_producer_instance.abort_transaction.assert_called_once()
         mock_producer_instance.begin_transaction.assert_called_once()
+
+
+class TestForwardWithSourceOffset(unittest.TestCase):
+    @patch("src.base.kafka_handler.Producer")
+    def setUp(self, producer):
+        self.handler = ExactlyOnceKafkaProduceHandler()
+        self.producer = producer.return_value
+        self.source = MagicMock()
+        self.source.topic.return_value = "incoming"
+        self.source.partition.return_value = 2
+        self.source.offset.return_value = 17
+
+    def test_commits_next_offset_with_forwarded_record(self):
+        self.handler.produce("outgoing", "data", source=(self.source, sentinel.group))
+
+        self.assertEqual(
+            [entry[0] for entry in self.producer.mock_calls],
+            [
+                "init_transactions",
+                "flush",
+                "begin_transaction",
+                "produce",
+                "send_offsets_to_transaction",
+                "commit_transaction",
+            ],
+        )
+        offsets, metadata, timeout = (
+            self.producer.send_offsets_to_transaction.call_args.args
+        )
+        self.assertEqual(
+            [(p.topic, p.partition, p.offset) for p in offsets], [("incoming", 2, 18)]
+        )
+        self.assertIs(metadata, sentinel.group)
+        self.assertEqual(timeout, 30)
+
+    def test_aborts_when_the_consumer_generation_is_rejected(self):
+        error = KafkaException(
+            KafkaError(KafkaError.ILLEGAL_GENERATION, txn_requires_abort=True)
+        )
+        self.producer.send_offsets_to_transaction.side_effect = error
+
+        with self.assertRaises(KafkaException) as result:
+            self.handler.produce(
+                "outgoing", "data", source=(self.source, sentinel.group)
+            )
+
+        self.assertIs(result.exception, error)
+        self.producer.abort_transaction.assert_called_once()
+        self.producer.commit_transaction.assert_not_called()
+
+    @patch("src.base.kafka_handler.time.sleep")
+    def test_retries_an_ambiguous_commit_without_resending_the_record(self, sleep):
+        error = KafkaException(KafkaError(KafkaError._TIMED_OUT, retriable=True))
+        self.producer.commit_transaction.side_effect = error
+
+        with self.assertRaises(KafkaException) as result:
+            self.handler.produce(
+                "outgoing", "data", source=(self.source, sentinel.group)
+            )
+
+        self.assertIs(result.exception, error)
+        self.producer.produce.assert_called_once()
+        self.producer.send_offsets_to_transaction.assert_called_once()
+        self.assertEqual(self.producer.commit_transaction.call_args_list, [call()] * 3)
+        self.producer.abort_transaction.assert_not_called()
 
 
 class TestCommitTransactionWithRetry(unittest.TestCase):

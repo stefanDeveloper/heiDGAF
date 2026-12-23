@@ -41,7 +41,9 @@ class LogServer:
     """
 
     def __init__(self) -> None:
-        self.kafka_consume_handler = SimpleKafkaConsumeHandler(CONSUME_TOPIC)
+        self.kafka_consume_handler = SimpleKafkaConsumeHandler(
+            CONSUME_TOPIC, read_committed=True
+        )
         self.kafka_produce_handler = ExactlyOnceKafkaProduceHandler()
 
         # databases
@@ -82,41 +84,53 @@ class LogServer:
             message (str): Message to be sent.
         """
         self.kafka_produce_handler.produce(topic=PRODUCE_TOPIC, data=message)
+        self._record_forwarded(message_id, message, datetime.datetime.now())
+
+    def _record_forwarded(
+        self, message_id: uuid.UUID, message: str, forwarded_at: datetime.datetime
+    ) -> None:
         logger.debug(f"Sent: '{message}'")
 
         self.server_logs_timestamps.insert(
             dict(
                 message_id=message_id,
                 event="timestamp_out",
-                event_timestamp=datetime.datetime.now(),
+                event_timestamp=forwarded_at,
             )
         )
 
     async def fetch_from_kafka(self) -> None:
         """Fetches data from the configured Kafka topic in a loop.
 
-        Starts an asynchronous loop to continuously fetch new data from the Kafka topic.
-        When a message is consumed, the unprocessed log line string including
-        its timestamp ("timestamp_in") is logged.
+        Forward each message and its consumed offset in one Kafka transaction.
+        Record receipt and forwarding timestamps after that transaction succeeds.
         """
         loop = asyncio.get_running_loop()
 
         while True:
-            key, value, topic = await loop.run_in_executor(
-                None, self.kafka_consume_handler.consume
+            message = await loop.run_in_executor(
+                None, self.kafka_consume_handler.consume_message
             )
+            received_at = datetime.datetime.now()
+            value = (message.value() or b"").decode("utf-8")
             logger.debug(f"From Kafka: '{value}'")
 
+            group_metadata = (
+                self.kafka_consume_handler.consumer.consumer_group_metadata()
+            )
+            self.kafka_produce_handler.produce(
+                topic=PRODUCE_TOPIC, data=value, source=(message, group_metadata)
+            )
+            forwarded_at = datetime.datetime.now()
             message_id = uuid.uuid4()
             self.server_logs.insert(
                 dict(
                     message_id=message_id,
-                    timestamp_in=datetime.datetime.now(),
+                    timestamp_in=received_at,
                     message_text=value,
                 )
             )
-
-            self.send(message_id, value)
+            self._record_forwarded(message_id, value, forwarded_at)
 
     async def fetch_from_file(self, file: str = READ_FROM_FILE) -> None:
         """Starts a loop to continuously check for new lines at the end of the input file and sends them.

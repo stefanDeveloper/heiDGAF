@@ -47,7 +47,9 @@ class LogCollector:
         self.loglines = asyncio.Queue()
         self.batch_handler = BufferedBatchSender()
         self.logline_handler = LoglineHandler()
-        self.kafka_consume_handler = ExactlyOnceKafkaConsumeHandler(CONSUME_TOPIC)
+        self.kafka_consume_handler = ExactlyOnceKafkaConsumeHandler(
+            CONSUME_TOPIC, read_committed=True
+        )
 
         # databases
         self.failed_dns_loglines = ClickHouseKafkaSender("failed_dns_loglines")

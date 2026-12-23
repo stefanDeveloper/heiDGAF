@@ -4,7 +4,7 @@ services:
     #   context: ../../..
     #   dockerfile: docker/dockerfiles/Dockerfile.monitoring
     #   network: host
-    image: stefan96/heidgaf-monitoring:v1.0.0
+    image: stefan96/heidgaf-monitoring:v1.0.2
     restart: "unless-stopped"
     # platform: linux/x86_64
     volumes:

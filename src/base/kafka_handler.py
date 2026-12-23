@@ -16,7 +16,9 @@ from confluent_kafka import (
     Consumer,
     KafkaError,
     KafkaException,
+    Message,
     Producer,
+    TopicPartition,
 )
 from confluent_kafka.admin import AdminClient, NewTopic
 
@@ -207,41 +209,60 @@ class ExactlyOnceKafkaProduceHandler(KafkaProduceHandler):
         super().__init__(conf)
         self.producer.init_transactions()
 
-    def produce(self, topic: str, data: str, key: None | str = None) -> None:
-        """Produce a message to the specified Kafka topic with exactly-once semantics.
+    def produce(
+        self,
+        topic: str,
+        data: str,
+        key: str | None = None,
+        *,
+        source: tuple[Message, object] | None = None,
+    ) -> None:
+        """Produce a message and optionally commit its source offset atomically.
 
-        Sends the provided data within a Kafka transaction to ensure exactly-once
-        delivery. The transaction is automatically committed on success or aborted
-        on failure. Empty data is silently ignored.
-
-        Args:
-            topic (str): Target Kafka topic name.
-            data (str): Message data to send (ignored if empty).
-            key (str, optional): Optional message key for partitioning.
-                                 Default: None.
-
-        Raises:
-            KafkaException: If message production or transaction handling fails.
-            RuntimeError: If transaction commit fails after retries.
+        Source contains the consumed record and its consumer group metadata.
+        Empty data still advances the source offset when one is supplied.
         """
-        if not data:
+        if not data and source is None:
             return
 
         self.producer.flush()
         self.producer.begin_transaction()
 
+        committing = False
         try:
-            self.producer.produce(
-                topic=topic,
-                key=key,
-                value=data,
-                callback=kafka_delivery_report,
-            )
+            if data:
+                self.producer.produce(
+                    topic=topic,
+                    key=key,
+                    value=data,
+                    callback=kafka_delivery_report,
+                )
+            if source is not None:
+                message, group_metadata = source
+                next_offset = TopicPartition(
+                    message.topic(), message.partition(), message.offset() + 1
+                )
+                self.producer.send_offsets_to_transaction(
+                    [next_offset], group_metadata, 30
+                )
 
+            committing = True
             self.commit_transaction_with_retry()
-        except Exception:
-            self.producer.abort_transaction()
-            logger.error("Transaction aborted.")
+        except Exception as exception:
+            # An ambiguous commit must be resolved by Kafka on restart. Aborting
+            # it after a timeout could conflict with an in-progress commit.
+            error = exception.args[0] if isinstance(exception, KafkaException) else None
+            if (
+                source is None
+                or not committing
+                or (isinstance(error, KafkaError) and error.txn_requires_abort())
+            ):
+                try:
+                    self.producer.abort_transaction()
+                except KafkaException as abort_error:
+                    logger.warning("Kafka transaction abort failed: %s", abort_error)
+                else:
+                    logger.error("Transaction aborted.")
             raise
 
     def commit_transaction_with_retry(
@@ -249,9 +270,7 @@ class ExactlyOnceKafkaProduceHandler(KafkaProduceHandler):
     ) -> None:
         """Commit a Kafka transaction with automatic retry logic.
 
-        Attempts to commit the current transaction with built-in retry mechanism
-        for handling transient failures. If committing fails due to conflicting
-        API calls, the method will retry after the specified interval.
+        Retries transient failures by committing the same transaction again.
 
         Args:
             max_retries (int): Maximum number of commit retry attempts. Default: 3.
@@ -271,17 +290,22 @@ class ExactlyOnceKafkaProduceHandler(KafkaProduceHandler):
                 self.producer.commit_transaction()
                 committed = True
             except KafkaException as e:
+                error = e.args[0]
+                if isinstance(error, KafkaError) and error.txn_requires_abort():
+                    raise
                 if (
                     "Conflicting commit_transaction API call is already in progress"
-                    in str(e)
+                    not in str(e)
                 ):
-                    retry_count += 1
-                    logger.debug(
-                        "Conflicting commit_transaction API call is already in progress: Retrying"
-                    )
-                    time.sleep(retry_interval_ms / 1000.0)
-                else:
-                    raise e
+                    if not (
+                        isinstance(error, KafkaError)
+                        and error.retriable()
+                        and retry_count + 1 < max_retries
+                    ):
+                        raise
+                retry_count += 1
+                logger.debug("Retrying Kafka transaction commit: %s", e)
+                time.sleep(retry_interval_ms / 1000.0)
 
         if not committed:
             raise RuntimeError("Failed to commit transaction after retries.")
@@ -299,13 +323,16 @@ class KafkaConsumeHandler(KafkaHandler):
         consumer (Consumer): Confluent Kafka Consumer instance.
     """
 
-    def __init__(self, topics: str | list[str]) -> None:
+    def __init__(
+        self, topics: str | list[str], *, read_committed: bool = False
+    ) -> None:
         """
         Creates a Kafka consumer, ensures the specified topics exist, and
         subscribes to them. Topics are automatically created if they don't exist.
 
         Args:
             topics (str | list[str]): Topic name(s) to subscribe to.
+            read_committed: Hide records from aborted or open transactions.
                                       Can be a single topic string or list of topics.
 
         Raises:
@@ -327,6 +354,8 @@ class KafkaConsumeHandler(KafkaHandler):
             "auto.offset.reset": "earliest",
             "enable.partition.eof": True,
         }
+        if read_committed:
+            conf["isolation.level"] = "read_committed"
         self.consumer = Consumer(conf)
 
         if isinstance(topics, str):
@@ -446,13 +475,6 @@ class SimpleKafkaConsumeHandler(KafkaConsumeHandler):
     offset management by the application.
     """
 
-    def __init__(self, topics: str | list[str]) -> None:
-        """
-        Args:
-            topics (str | list[str]): Topic name(s) to subscribe to.
-        """
-        super().__init__(topics)
-
     def consume(self) -> tuple[Optional[str], Optional[str], Optional[str]]:
         """
         Consume messages from subscribed Kafka topics.
@@ -474,34 +496,31 @@ class SimpleKafkaConsumeHandler(KafkaConsumeHandler):
             KeyboardInterrupt: If consumption is interrupted by user.
             KafkaException: If message commit fails.
         """
-        empty_data_retrieved = False
-
         try:
-            while True:
-                msg = self.consumer.poll(timeout=1.0)
-
-                if msg is None:
-                    if not empty_data_retrieved:
-                        logger.info("Waiting for messages...")
-
-                    empty_data_retrieved = True
-                    continue
-
-                if msg.error():
-                    if msg.error().code() == KafkaError._PARTITION_EOF:
-                        continue
-                    else:
-                        logger.error(f"Consumer error: {msg.error()}")
-                        raise ValueError("Message is invalid")
-
-                # unpack message
-                key = msg.key().decode("utf-8") if msg.key() else None
-                value = msg.value().decode("utf-8") if msg.value() else None
-                topic = msg.topic() if msg.topic() else None
-
-                return key, value, topic
+            msg = self.consume_message()
+            key = msg.key().decode("utf-8") if msg.key() else None
+            value = msg.value().decode("utf-8") if msg.value() else None
+            return key, value, msg.topic() or None
         except KeyboardInterrupt:
             logger.info("Stopping KafkaConsumeHandler...")
+
+    def consume_message(self) -> Message:
+        """Read a record without committing, preserving its topic and offset."""
+        empty_data_retrieved = False
+        while True:
+            msg = self.consumer.poll(timeout=1.0)
+            if msg is None:
+                if not empty_data_retrieved:
+                    logger.info("Waiting for messages...")
+                empty_data_retrieved = True
+                continue
+
+            error = msg.error()
+            if error is None:
+                return msg
+            if error.code() != KafkaError._PARTITION_EOF:
+                logger.error(f"Consumer error: {error}")
+                raise ValueError("Message is invalid")
 
 
 class ExactlyOnceKafkaConsumeHandler(KafkaConsumeHandler):
@@ -511,13 +530,6 @@ class ExactlyOnceKafkaConsumeHandler(KafkaConsumeHandler):
     Messages are automatically committed after successful processing to
     ensure each message is processed exactly once.
     """
-
-    def __init__(self, topics: str | list[str]) -> None:
-        """
-        Args:
-            topics (str | list[str]): Topic name(s) to subscribe to.
-        """
-        super().__init__(topics)
 
     def consume(self) -> tuple[Optional[str], Optional[str], Optional[str]]:
         """

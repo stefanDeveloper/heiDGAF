@@ -4,7 +4,7 @@ services:
     #   context: ../../..
     #   dockerfile: docker/dockerfiles/Dockerfile.logserver
     #   network: host
-    image: stefan96/heidgaf-logserver:v1.0.0
+    image: stefan96/heidgaf-logserver:v1.0.2
     restart: "unless-stopped"
     networks:
       heidgaf:
@@ -29,7 +29,7 @@ services:
     #   context: ../../..
     #   dockerfile: docker/dockerfiles/Dockerfile.logcollector
     #   network: host
-    image: stefan96/heidgaf-logcollector:v1.0.0
+    image: stefan96/heidgaf-logcollector:v1.0.2
     restart: "unless-stopped"
     volumes:
       - ../../../config.yaml:/app/config.yaml
@@ -53,7 +53,7 @@ services:
     #   context: ../../..
     #   dockerfile: docker/dockerfiles/Dockerfile.prefilter
     #   network: host
-    image: stefan96/heidgaf-prefilter:v1.0.0
+    image: stefan96/heidgaf-prefilter:v1.0.2
     restart: "unless-stopped"
     volumes:
       - ../../../config.yaml:/app/config.yaml
@@ -78,7 +78,7 @@ services:
     #   context: ../../..
     #   dockerfile: docker/dockerfiles/Dockerfile.inspector
     #   network: host
-    image: stefan96/heidgaf-inspector:v1.0.0
+    image: stefan96/heidgaf-inspector:v1.0.2
     restart: "unless-stopped"
     volumes:
       - ../../../config.yaml:/app/config.yaml
@@ -104,7 +104,7 @@ services:
     #   context: ../../..
     #   dockerfile: docker/dockerfiles/Dockerfile.detector
     #   network: host
-    image: stefan96/heidgaf-detector:v1.0.0
+    image: stefan96/heidgaf-detector:v1.0.2
     restart: "unless-stopped"
     volumes:
       - ../../../config.yaml:/app/config.yaml
